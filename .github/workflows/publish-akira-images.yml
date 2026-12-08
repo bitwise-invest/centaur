@@ -52,11 +52,6 @@ jobs:
             context: .
             dockerfile: services/token-broker/Dockerfile
             target: ""
-          - service: console
-            repository: akira/centaur-console
-            context: services/console
-            dockerfile: services/console/Dockerfile
-            target: ""
           - service: githubbot
             repository: akira/centaur-githubbot
             context: .
