@@ -49,6 +49,19 @@ fn harness_auth_fragments_are_baked_in() {
         Some("META_AI_API_KEY")
     );
 
+    let google = harness_auth_fragment("google", "api_key").unwrap().unwrap();
+    assert_eq!(
+        google.transforms[0].config.secrets[0].rules[0]["host"].as_str(),
+        Some("generativelanguage.googleapis.com")
+    );
+    let google_placeholders = placeholder_env(&[google]);
+    assert_eq!(
+        google_placeholders
+            .get("GEMINI_API_KEY")
+            .map(String::as_str),
+        Some("GEMINI_API_KEY")
+    );
+
     let claude_code = harness_auth_fragment("claude-code", "api_key")
         .unwrap()
         .unwrap();
@@ -113,6 +126,21 @@ fn custom_provider_default_model_is_optional() {
     )
     .unwrap();
     assert_eq!(fragments.len(), 1);
+}
+
+#[test]
+fn custom_provider_web_search_must_be_boolean() {
+    let provider = |web_search: serde_json::Value| {
+        serde_json::json!({"private": {
+            "name": "Private", "baseUrl": "https://inference.example.com/v1",
+            "apiKeyEnv": "PRIVATE_API_KEY", "webSearch": web_search
+        }})
+        .to_string()
+    };
+    for valid in [true, false] {
+        assert!(custom_provider_auth_fragments(&provider(valid.into())).is_ok());
+    }
+    assert!(custom_provider_auth_fragments(&provider("disabled".into())).is_err());
 }
 
 #[test]
@@ -236,6 +264,10 @@ fn shipped_proxy_allowlist_preserves_integration_headers() {
         .find(|transform| transform["name"].as_str() == Some("header_allowlist"))
         .unwrap();
     let headers = header_allowlist["config"]["headers"].as_sequence().unwrap();
+
+    for header in ["mcp-protocol-version", "mcp-session-id"] {
+        assert!(headers.iter().any(|entry| entry.as_str() == Some(header)));
+    }
 
     assert!(
         headers
