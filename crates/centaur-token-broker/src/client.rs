@@ -515,13 +515,20 @@ fn interpret(
             })
         }
         ResponseFormat::OAuth => {
-            // Slack reports token errors as `{"ok": false, "error": ...}` with a 200.
-            if body.get("ok") == Some(&Value::Bool(false))
-                && let Some(code) = error_code
-            {
-                return Err(RefreshError::dead("oauth", code, status));
+            // Slack and GitHub report token errors with a 200.
+            let access_token = present_string(body.get("access_token"));
+            if let Some(code) = error_code {
+                if body.get("ok") == Some(&Value::Bool(false)) || code == "bad_refresh_token" {
+                    return Err(RefreshError::dead("oauth", code, status));
+                }
+                if access_token.is_none() {
+                    return Err(RefreshError {
+                        code: Some(code),
+                        ..RefreshError::retryable("oauth", Some(status))
+                    });
+                }
             }
-            let access_token = present_string(body.get("access_token")).ok_or_else(malformed)?;
+            let access_token = access_token.ok_or_else(malformed)?;
             let expires_in = match body.get("expires_in") {
                 None | Some(Value::Null) => None,
                 Some(Value::Number(number)) => Some(
@@ -779,6 +786,16 @@ mod tests {
             Err(dead("oauth", "invalid_refresh_token", 200))
         );
         assert_eq!(
+            interpret(
+                200,
+                br#"{"error":"bad_refresh_token","error_description":"expired"}"#,
+                false,
+                ResponseFormat::OAuth,
+                false,
+            ),
+            Err(dead("oauth", "bad_refresh_token", 200))
+        );
+        assert_eq!(
             interpret(400, b"", true, ResponseFormat::OAuth, false),
             Err(dead("http", "http_400", 400))
         );
@@ -790,6 +807,19 @@ mod tests {
 
     #[test]
     fn transient_failures_are_retryable() {
+        assert_eq!(
+            interpret(
+                200,
+                br#"{"error":"incorrect_client_credentials"}"#,
+                false,
+                ResponseFormat::OAuth,
+                false,
+            ),
+            Err(RefreshError {
+                code: Some("incorrect_client_credentials".to_owned()),
+                ..retryable("oauth", 200)
+            })
+        );
         assert_eq!(
             interpret(503, b"upstream down", false, ResponseFormat::OAuth, false),
             Err(retryable("http", 503))
