@@ -214,6 +214,7 @@
               "toolsSubdir": { "type": "string" },
               "workflowsSubdir": { "type": "string" },
               "skillsSubdir": { "type": "string" },
+              "connectorsSubdir": { "type": "string" },
               "promptPath": { "type": "string" },
               "personasSubdir": { "type": "string" }
             },
@@ -235,6 +236,7 @@
               "baseUrl": { "type": "string", "pattern": "^https://" },
               "apiKeyEnv": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
               "defaultModel": { "type": "string", "minLength": 1 },
+              "webSearch": { "type": "boolean" },
               "models": {
                 "type": "object",
                 "propertyNames": { "pattern": "\\S" },
@@ -295,6 +297,18 @@
           "properties": {
             "captureTranscripts": { "type": "boolean" },
             "captureToolTraces": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "codemode": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" }
           }
         }
       }
@@ -473,6 +487,7 @@
                 "enum": ["codex", "amp", "claudecode", "nanocodex", "hermes", "pi", "omp"]
               },
               "repoCache": { "type": "string", "enum": ["all", "public", "none"] },
+              "persona": { "type": "string", "minLength": 1 },
               "size": { "type": "integer", "minimum": 0 }
             }
           }
@@ -581,13 +596,24 @@
         },
         "extraEnv": {
           "type": "object",
-          "additionalProperties": { "type": "string" }
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "required": ["valueFrom"],
+                "additionalProperties": false,
+                "properties": { "valueFrom": { "type": "object", "minProperties": 1 } }
+              }
+            ]
+          }
         }
       }
     },
     "slackbotv2": {
       "type": "object",
       "properties": {
+        "extraCaCertificates": { "type": "string" },
         "agentViewEnabled": { "type": "boolean" },
         "mcpPublicUrl": { "type": "string" },
         "responseMetadataMode": {

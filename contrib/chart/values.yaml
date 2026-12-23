@@ -250,10 +250,11 @@ overlay:
 # toolServer.extraSources are mapped into this shape for compatibility.
 #
 # Subdirs default to the conventional layout — toolsSubdir: tools,
-# workflowsSubdir: workflows, skillsSubdir: .agents/skills — so most sources
-# only need `repo`; set `ref` to a branch, tag, or commit when you do not want
-# the repo's default branch. Directories missing from a repo are skipped at
-# runtime. Set a subdir to "" to explicitly disable that surface for a source.
+# workflowsSubdir: workflows, skillsSubdir: .agents/skills,
+# connectorsSubdir: connectors — so most sources only need `repo`; set `ref` to
+# a branch, tag, or commit when you do not want the repo's default branch.
+# Directories missing from a repo are skipped at runtime. Set a subdir to ""
+# to explicitly disable that surface for a source.
 # Repo visibility defaults to private; set visibility: public only for repos
 # safe to expose to principals with sandbox_repo_cache=public.
 overlays:
@@ -269,6 +270,7 @@ overlays:
   #   visibility: private
   #   toolsSubdir: ""
   #   skillsSubdir: ""
+  #   connectorsSubdir: ""
 
 codex:
   # Operator-defined OpenAI-compatible Responses providers. Each provider is
@@ -283,6 +285,9 @@ codex:
   #       apiKeyEnv: PRIVATE_RESPONSES_API_KEY
   #       # Optional; callers must pass --model when omitted.
   #       defaultModel: example-model
+  #       # Optional (default true); false stops Codex from sending its hosted
+  #       # web_search tool to this provider, for endpoints that reject it.
+  #       webSearch: false
   #       # Optional metadata for natural-language selection and display.
   #       models:
   #         example-model:
@@ -295,6 +300,15 @@ codex:
   #           defaultReasoning: high
   #           reasoningAliases: {max: high}
   customProviders: {}
+
+# Code Mode runtime image. api-rs builds one sandbox per principal from this
+# slim image when `apiRs.mcpV2Enabled` is true; it must be set then. Pull policy
+# and pull secrets reuse `sandbox.image.pullPolicy` and
+# `global.imagePullSecrets`. Rendered as CENTAUR_CODEMODE_IMAGE.
+codemode:
+  image:
+    repository: centaur-codemode
+    tag: latest
 
 sandbox:
   image:
@@ -457,6 +471,10 @@ agentSandbox:
 # for POST /api/v1/proxy/sync while all operator/admin traffic continues to use
 # Console. The service reads Console's database directly.
 proxySync:
+  # Deployment-owned WSS destinations that granted SSH keys may reach.
+  # Example: [{host: "*.dev.example.com", path: /events/events, username: dev}]
+  # Empty denies dynamic targets. Exact paths and TLS verification are mandatory.
+  sshTargets: []
   # Two replicas keep sync available during pod restarts and rolling updates.
   replicaCount: 2
   nodeSelector: {}
@@ -648,19 +666,34 @@ apiRs:
   # incompatible with preapproved mode. Internal workflow/MCP sessions use
   # separate principal-provisioning paths.
   sessionPrincipalAdmission: automatic
-  # Expose the experimental centaur MCP dispatcher (currently action=list).
+  # Serve /mcp through Code Mode: a centaur-codemode sandbox per principal,
+  # with api-rs forwarding catalog search/load and centaur_execute over HTTP.
+  # A principal normally has one sandbox; with several api-rs replicas (or
+  # during a rolling deploy) it may briefly have more, which is harmless.
+  # Readiness is the sandbox pod's own readiness probe; api-rs neither polls the
+  # sandbox nor waits for one shared instance. false serves one MCP tool per
+  # Centaur CLI tool.
+  # Rendered as CENTAUR_MCP_V2_ENABLED.
   mcpV2Enabled: false
   sandboxReadyTimeoutSecs: 90
   # Warm pool of default-harness sandboxes with full repo-cache access.
   # Ignored when sandboxWarmPools is set.
   sandboxWarmPoolSize: 3
-  # Warm pools per harness and repo-cache access, so sessions that differ in
-  # either still get a ready sandbox. Observability is granted at claim time
-  # and does not split pools. Example:
+  # Warm pools per harness, repo-cache access, and optional persona, so
+  # sessions that differ in any of them still get a ready sandbox. A pool
+  # without a persona serves only sessions without one, so with a default
+  # persona configured, add a pool for it. A persona pool must name a
+  # deployed persona allowed for its repoCache and, if the persona pins a
+  # harness, use that harness. Observability is granted at claim time and
+  # does not split pools. Example:
   # sandboxWarmPools:
   #   - harness: codex
   #     repoCache: all      # all | public | none
   #     size: 3
+  #   - harness: codex
+  #     repoCache: all
+  #     persona: eng
+  #     size: 2
   #   - harness: claudecode
   #     repoCache: public
   #     size: 1
@@ -807,6 +840,14 @@ apiRs:
     periodSeconds: 10
     timeoutSeconds: 5
   terminationGracePeriodSeconds: 35
+  # Extra environment variables: strings or Kubernetes valueFrom objects.
+  # extraEnv:
+  #   LOG_LEVEL: "info"
+  #   EXAMPLE_TOKEN:
+  #     valueFrom:
+  #       secretKeyRef:
+  #         name: example-secret
+  #         key: example-key
   extraEnv: {}
   resources: {}
   # PriorityClass for the api-rs control plane pod itself. Pair with
@@ -817,6 +858,10 @@ apiRs:
 # Chat SDK Slackbot v2. Forwards Slack events to the api-rs control plane
 # (:8080) and streams responses back. Listens on :3001.
 slackbotv2:
+  # Optional public PEM CA bundle trusted in addition to the runtime's default
+  # roots (for example, a database CA). Stored in a ConfigMap, never private keys.
+  # A change updates the pod checksum so the runtime reloads its trust at startup.
+  extraCaCertificates: ""
   enabled: true
   replicaCount: 1
   image:
@@ -961,6 +1006,10 @@ slackbotv2:
 # Disabled by default: requires the LINEAR_ACCESS_TOKEN / LINEARBOT_WEBHOOK_SECRET
 # secrets from the Linear OAuth app install (see contrib/scripts/bootstrap-k8s-secrets.sh).
 linearbot:
+  # Optional public PEM CA bundle trusted in addition to the runtime's default
+  # roots (for example, a database CA). Stored in a ConfigMap, never private keys.
+  # A change updates the pod checksum so the runtime reloads its trust at startup.
+  extraCaCertificates: ""
   enabled: false
   replicaCount: 1
   image:
@@ -986,6 +1035,10 @@ linearbot:
 # default: supports a GITHUBBOT_TOKEN (PAT) or GitHub App credentials. Both modes
 # require GITHUBBOT_WEBHOOK_SECRET. userName must be the bot account's login.
 githubbot:
+  # Optional public PEM CA bundle trusted in addition to the runtime's default
+  # roots (for example, a database CA). Stored in a ConfigMap, never private keys.
+  # A change updates the pod checksum so the runtime reloads its trust at startup.
+  extraCaCertificates: ""
   enabled: false
   replicaCount: 1
   image:
@@ -1040,6 +1093,9 @@ discordbot:
   userName: centaur
   # Comma/space-separated Discord guild IDs. The bot is INERT (ignores all messages) until set.
   guildAllowlist: ""
+  # Comma/space-separated Discord channel IDs the bot answers in; threads count as their
+  # parent channel. Empty means every channel in an allowlisted guild.
+  channelAllowlist: ""
   # Comma/space-separated role IDs whose mentions also trigger the bot.
   mentionRoleIds: ""
   # Rename auto-created threads to the triggering message; set false to keep generic names.
@@ -1131,7 +1187,8 @@ externalDatabase:
   # namespace.
   namespace: ""
   port: 5432
-  # Keyword search backend for company context. "postgres" (used when empty)
+  # Keyword search backend for company context, in api-rs and the
+  # company-context service. "postgres" (used when empty)
   # uses built-in full-text search and works on RDS and Cloud SQL; "paradedb"
   # uses BM25 and requires the pg_search extension. Must be empty while
   # postgres.enabled=true: the bundled Postgres always uses "paradedb". A
