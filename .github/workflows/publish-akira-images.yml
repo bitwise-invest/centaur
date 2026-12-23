@@ -54,7 +54,7 @@ jobs:
             target: ""
           - service: console
             repository: akira/centaur-console
-            context: services/console
+            context: .
             dockerfile: services/console/Dockerfile
             target: ""
           - service: githubbot
