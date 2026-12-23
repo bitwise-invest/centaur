@@ -4,11 +4,11 @@
 //! `cargo run -p centaur-console-db --example migrate -- <url>`. Each test inserts uniquely named rows, so tests can
 //! share one database and run in parallel.
 
-use active_record_encryption::ActiveRecordEncryption;
 use centaur_console_db::{
     ApiClient, ApiClientPrincipal, REDACTED, SecretValues, Subject, api_client_principals,
     build_config, find_api_client, find_principal, find_principal_by_foreign_id, models::Config,
 };
+use centaur_crypto::SecretCipher;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -55,7 +55,7 @@ impl Fixture {
     async fn principal(&self, label: &str) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, name, kind, labels, slack_user_id, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Example', 'slack_dm', '{\"team\": \"core\"}', 'U12345678', $2, now(), now()) RETURNING id",
+             VALUES ($1, 'Example', 'external_slack_user', '{\"team\": \"core\"}', 'U12345678', $2, now(), now()) RETURNING id",
         )
         .bind(self.name(label))
         .bind(self.admin)
@@ -259,7 +259,7 @@ async fn redacted_config_is_the_live_config_without_secret_values() {
         slack_history_channel_ids: &empty,
         proxy_labels: &labels,
     };
-    let encryption = ActiveRecordEncryption::new(PRIMARY_KEY, SALT);
+    let encryption = SecretCipher::legacy_only(PRIMARY_KEY, SALT);
 
     let live = build_config(
         &fixture.pool,
@@ -338,7 +338,7 @@ async fn reads_principals_users_and_direct_slack_permissions() {
         Some(fixture.name("principal").as_str())
     );
     assert_eq!(by_id.name.as_deref(), Some("Example"));
-    assert_eq!(by_id.kind, "slack_dm");
+    assert_eq!(by_id.kind, "external_slack_user");
     assert_eq!(by_id.labels, json!({ "team": "core" }));
     assert_eq!(by_id.slack_user_id.as_deref(), Some("U12345678"));
     assert_eq!(by_id.sandbox_repo_cache, "all");
@@ -442,7 +442,7 @@ async fn dead_or_expired_broker_credentials_are_withheld() {
         .await;
     fixture.grant(principal, "static_secret_id", secret).await;
 
-    let encryption = ActiveRecordEncryption::new(PRIMARY_KEY, SALT);
+    let encryption = SecretCipher::legacy_only(PRIMARY_KEY, SALT);
     let empty_ids = json!([]);
     let empty_labels = json!({});
     let subject = Subject {
