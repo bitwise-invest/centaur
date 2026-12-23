@@ -416,19 +416,19 @@ impl Provider {
     }
 
     pub(crate) fn refreshable(&self) -> bool {
-        !matches!(self.kind, "attio" | "github")
+        self.kind != "attio"
+    }
+
+    fn refresh_token_optional(&self) -> bool {
+        matches!(self.kind, SLACK_KEY | GITHUB_KEY)
     }
 
     pub(crate) fn require_refresh_token(&self) -> bool {
-        if self.kind == SLACK_KEY {
-            false
-        } else {
-            self.refreshable()
-        }
+        self.refreshable() && !self.refresh_token_optional()
     }
 
     pub(crate) fn refreshable_result(&self, result: &CodeExchangeResult) -> bool {
-        if self.kind == SLACK_KEY {
+        if self.refresh_token_optional() {
             result
                 .refresh_token
                 .as_deref()
@@ -1479,6 +1479,22 @@ mod tests {
             vec![http::header("Accept", "application/json")]
         );
         assert!(custom(Map::new()).extra_token_headers().is_empty());
+    }
+
+    #[test]
+    fn github_logins_refresh_only_when_github_issues_a_refresh_token() {
+        let github = Provider::registry(GITHUB_KEY).unwrap();
+        let result = |refresh_token: Option<&str>| CodeExchangeResult {
+            access_token: "ghu_access".to_owned(),
+            refresh_token: refresh_token.map(str::to_owned),
+            expires_in: refresh_token.map(|_| 28_800),
+            scope: None,
+            id_token: None,
+            response: Value::Null,
+        };
+        assert!(!github.require_refresh_token());
+        assert!(github.refreshable_result(&result(Some("ghr_refresh"))));
+        assert!(!github.refreshable_result(&result(None)));
     }
 
     #[test]
