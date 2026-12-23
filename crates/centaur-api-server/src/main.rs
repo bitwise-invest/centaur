@@ -3,7 +3,7 @@ mod args;
 
 use centaur_api_server::{
     ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    warm_slack_public_channel_cache,
+    spawn_scheduled_task_scheduler, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::SessionRuntime;
 use centaur_session_sqlx::PgSessionStore;
@@ -33,6 +33,10 @@ async fn main() -> Result<(), ServerError> {
     }
 
     let args = Args::parse();
+    info!(
+        codemode = centaur_api_server::mcp_codemode_enabled(),
+        "MCP surface"
+    );
     let api_auth = ApiAuthConfig::from_env()?;
     let listener = TcpListener::bind(args.server.bind_addr).await?;
     info!(
@@ -141,13 +145,20 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         .with_session_principal_admission(args.session_principal_admission())
         .with_openai_session_title_generator_from_env();
     runtime = runtime.with_personas(args.persona_registry()?);
+    if centaur_api_server::mcp_codemode_enabled() {
+        let image = args.codemode_image()?;
+        info!(image = %image, "MCP Code Mode sandboxes enabled");
+        runtime = runtime.with_codemode(image);
+    }
     let sandbox_capacity_config = args.sandbox_capacity_config();
     if let Some(config) = sandbox_capacity_config {
         runtime = runtime.with_sandbox_capacity(config);
     }
     let (warm_pools, warm_pool_config) =
         args.warm_pools(&iron_control.warm_pool_bootstrap_principal)?;
-    runtime = runtime.with_warm_pools(warm_pools, warm_pool_config);
+    runtime = runtime
+        .with_warm_pools(warm_pools, warm_pool_config)
+        .map_err(|error| ServerError::UnsupportedConfig(error.to_string()))?;
     runtime = runtime.with_sandbox_reaper(args.sandbox_reaper_config());
     runtime = runtime.with_sandbox_cleanup(args.sandbox_cleanup_config());
     if let Some(config) = args.session_event_retention_config() {
@@ -156,15 +167,19 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let workflow_host_sandbox = args
         .workflow_host_sandbox_runtime(&iron_control.workflow_host_principal)
         .await?;
-    let workflows = Some(
-        WorkflowRuntime::new(
-            store,
-            runtime.clone(),
-            workflow_host_sandbox,
-            iron_control.workflow_principal_registrar,
-        )
-        .await?,
-    );
+    let workflows = WorkflowRuntime::new(
+        store,
+        runtime.clone(),
+        workflow_host_sandbox,
+        iron_control.workflow_principal_registrar,
+    )
+    .await?;
+    // Console stores scheduled tasks; api-rs runs them.
+    match args.console_db() {
+        Some(console_db) => spawn_scheduled_task_scheduler(console_db, workflows.clone()),
+        None => warn!("Console database is not configured; scheduled tasks will not run"),
+    }
+    let workflows = Some(workflows);
 
     // Adopt executions orphaned by another control plane process
     // (deploy/crash): recover finished turns from recorded sandbox output,

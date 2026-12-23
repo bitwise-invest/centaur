@@ -1,4 +1,5 @@
 mod cleanup;
+mod codemode;
 mod retention;
 mod title_generator;
 
@@ -15,9 +16,9 @@ use std::{
 
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
-    Mount, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME, SandboxBackend,
-    SandboxCapabilities as BackendSandboxCapabilities, SandboxError, SandboxFile, SandboxId,
-    SandboxIoGuard, SandboxRead, SandboxResult, SandboxSpec, SandboxStatus, SandboxWrite,
+    Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
+    SandboxBackend, SandboxCapabilities as BackendSandboxCapabilities, SandboxError, SandboxFile,
+    SandboxId, SandboxIoGuard, SandboxRead, SandboxSpec, SandboxStatus, SandboxWrite,
 };
 use centaur_sandbox_manager::{
     SandboxManager, SandboxReaper, SandboxReaperConfig, WarmClaim, WarmPool, WarmPoolConfig,
@@ -35,7 +36,7 @@ use centaur_session_sqlx::{
 use centaur_telemetry::{
     record_sandbox_warm_pool_claim, record_session_execution_finished,
     record_session_execution_started, record_session_failure, record_session_first_token_latency,
-    set_span_parent_from_traceparent,
+    record_session_stdout_line_dropped, set_span_parent_from_traceparent,
 };
 use dashmap::{DashMap, DashSet};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt, future::BoxFuture, stream};
@@ -53,6 +54,7 @@ use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 use uuid::Uuid;
 
 pub use cleanup::SessionSandboxCleanupConfig;
+pub use codemode::CodemodeEndpoint;
 pub use retention::SessionEventRetentionConfig;
 pub use title_generator::SessionTitleGenerationError;
 use title_generator::{
@@ -85,13 +87,9 @@ const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
 /// Tools that need the observability capability. Each user turn tells the
 /// agent whether they work; the sandbox network policy enforces it.
 const OBSERVABILITY_TOOLS: &str = "vlogs,vmetrics,grafana";
-const ARTIFACT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 type SandboxSpecFactory = Arc<
     dyn Fn(&ThreadKey, &str, &HarnessType, Option<&PersonaContext>) -> SandboxSpec + Send + Sync,
->;
-type SandboxArtifactReader = Arc<
-    dyn Fn(SandboxId, String, usize) -> BoxFuture<'static, SandboxResult<Vec<u8>>> + Send + Sync,
 >;
 type SessionInputSink = FramedWrite<SandboxWrite, LinesCodec>;
 type ExecutionSpanRegistry = Arc<Mutex<HashMap<String, Span>>>;
@@ -188,6 +186,9 @@ pub struct SessionRuntime {
     /// drain takes the write side; execution paths hold a read guard until
     /// their active row and stdout ownership are durable.
     execution_admission: Arc<RwLock<()>>,
+    /// MCP Code Mode configuration, endpoint cache, and single-flight table.
+    /// `None` means Code Mode is disabled on this control plane.
+    codemode: Option<codemode::CodemodeState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -361,33 +362,45 @@ impl PersonaRegistry {
 pub struct SandboxRuntime {
     manager: Arc<SandboxManager>,
     spec_factory: SandboxSpecFactory,
-    /// Optional out-of-band transport supplied by runtimes that can read artifacts.
-    artifact_reader: Option<SandboxArtifactReader>,
-    /// Builds the base spec a warm sandbox for a harness boots from. Warm
-    /// pools apply their repo-cache access on top of it.
+    /// Builds the base spec a warm sandbox for a harness and optional persona
+    /// boots from. Warm pools apply their repo-cache access on top of it.
     warm_spec_factory: Option<WarmHarnessSpecFactory>,
     /// The deployment's default harness (`SESSION_SANDBOX_HARNESS`).
     default_harness: Option<HarnessType>,
 }
 
-type WarmHarnessSpecFactory = Arc<dyn Fn(&HarnessType) -> SandboxSpec + Send + Sync>;
+type WarmHarnessSpecFactory =
+    Arc<dyn Fn(&HarnessType, Option<&PersonaContext>) -> SandboxSpec + Send + Sync>;
 
 /// One configured warm pool: how many sandboxes to keep booted for sessions
-/// on `harness` with `repo_cache` access. Observability is not part of the
-/// pool: warm sandboxes boot without it and claims grant it when needed.
+/// on `harness` with `repo_cache` access and, when set, `persona`. A pool
+/// without a persona serves only sessions without one. Observability is not
+/// part of the pool: warm sandboxes boot without it and claims grant it when
+/// needed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WarmPoolTarget {
     pub harness: HarnessType,
     pub repo_cache: SessionRepoCacheAccess,
+    #[serde(default)]
+    pub persona: Option<String>,
     pub size: usize,
 }
 
 #[derive(Clone)]
 struct WarmPools {
     manager: Arc<WarmPoolManager>,
-    /// Workload key of each configured pool, by harness and repo-cache access.
-    keys: Vec<(HarnessType, SessionRepoCacheAccess, String)>,
+    /// Workload key of each configured pool, by harness, repo-cache access,
+    /// and persona.
+    keys: Vec<WarmPoolKey>,
+}
+
+#[derive(Clone)]
+struct WarmPoolKey {
+    harness: HarnessType,
+    repo_cache: SessionRepoCacheAccess,
+    persona: Option<String>,
+    workload_key: String,
 }
 
 impl WarmPools {
@@ -395,13 +408,16 @@ impl WarmPools {
         &self,
         harness: &HarnessType,
         repo_cache: &SessionRepoCacheAccess,
+        persona: Option<&str>,
     ) -> Option<&str> {
         self.keys
             .iter()
-            .find(|(pool_harness, pool_repo_cache, _)| {
-                pool_harness == harness && pool_repo_cache == repo_cache
+            .find(|key| {
+                &key.harness == harness
+                    && &key.repo_cache == repo_cache
+                    && key.persona.as_deref() == persona
             })
-            .map(|(_, _, workload_key)| workload_key.as_str())
+            .map(|key| key.workload_key.as_str())
     }
 }
 
@@ -473,6 +489,36 @@ pub struct ExecuteSessionInput {
     pub max_duration_ms: Option<u64>,
 }
 
+/// Whether appended user messages reached a running execution as a steer.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteeringStatus {
+    /// Written to the active execution's sandbox input.
+    Delivered,
+    /// No execution was queued or running, so no harness saw the messages.
+    NoActiveExecution,
+    /// Nothing was written (lookup failed, no pipe, or the execution ended
+    /// first), so no harness saw the messages.
+    NotDelivered,
+    /// Writing to the sandbox failed partway or with an ambiguous transport
+    /// error; the harness may have seen some or all of the messages.
+    DeliveryUnknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SteeringOutcome {
+    pub status: SteeringStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppendMessagesOutcome {
+    pub message_ids: Vec<String>,
+    /// `None` when the append held no user message to steer with.
+    pub steering: Option<SteeringOutcome>,
+}
+
 #[derive(Clone, Debug)]
 pub struct InterruptExecutionOutcome {
     pub interrupted: bool,
@@ -495,15 +541,12 @@ pub struct ToolHostCallInput {
 pub enum ToolHostInvocation {
     /// Invoke a Python client method through `centaur-tools call`.
     V1 { method: String, arguments: Value },
-    /// Run a tool CLI through `centaur-tools run`.
-    V2 { argv: Vec<String> },
 }
 
 impl ToolHostInvocation {
     fn method(&self) -> &str {
         match self {
             Self::V1 { method, .. } => method,
-            Self::V2 { .. } => "cli",
         }
     }
 }
@@ -536,12 +579,6 @@ pub struct ToolHostCallOutput {
     pub stderr: String,
     pub exit_status: Option<i32>,
     pub timed_out: bool,
-}
-
-#[derive(Debug)]
-pub struct SandboxArtifactOutput {
-    pub sandbox_id: String,
-    pub contents: Vec<u8>,
 }
 
 #[derive(Debug, Error)]
@@ -737,10 +774,15 @@ impl SandboxCapacityController {
             .iter()
             .filter(|observed| {
                 status_consumes_running_slot(&observed.status)
+                    && !centaur_sandbox_core::is_codemode_workload(&observed.labels)
                     && !ready_warm.contains(observed.id.as_str())
             })
             .count())
     }
+}
+
+fn drain_skips_sandbox(sandbox: &ObservedSandbox, force: bool) -> bool {
+    !force && centaur_sandbox_core::is_codemode_workload(&sandbox.labels)
 }
 
 fn status_consumes_running_slot(status: &SandboxStatus) -> bool {
@@ -833,6 +875,7 @@ impl SessionRuntime {
             stdout_owner_id: format!("api-rs-{}", uuid::Uuid::new_v4().simple()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             execution_admission: Arc::new(RwLock::new(())),
+            codemode: None,
         }
     }
 
@@ -939,15 +982,6 @@ impl SessionRuntime {
                 method: method.trim().to_owned(),
                 arguments,
             },
-            ToolHostInvocation::V2 { argv } => {
-                if argv.iter().any(|arg| arg.contains('\0')) {
-                    return Err(SessionRuntimeError::BadRequest(
-                        "tool host argv must not contain NUL characters".to_owned(),
-                    )
-                    .into());
-                }
-                ToolHostInvocation::V2 { argv }
-            }
         };
         if principal_id.is_empty() {
             return Err(SessionRuntimeError::BadRequest(
@@ -999,113 +1033,6 @@ impl SessionRuntime {
         self.tool_host_call_locks
             .remove_if(thread_key.as_str(), |_, lock| Arc::strong_count(lock) == 1);
         result
-    }
-
-    /// Read an artifact from an existing principal-bound MCP sandbox.
-    /// Artifact bytes remain transient, while lifecycle changes are recorded normally.
-    pub async fn read_sandbox_artifact(
-        &self,
-        principal_id: &str,
-        artifact_path: &str,
-        max_bytes: usize,
-    ) -> Result<SandboxArtifactOutput, SessionRuntimeError> {
-        let principal_id = principal_id.trim();
-        if principal_id.is_empty() {
-            return Err(SessionRuntimeError::BadRequest(
-                "tool host principal_id is required".to_owned(),
-            ));
-        }
-        if artifact_path.is_empty() {
-            return Err(SessionRuntimeError::BadRequest(
-                "artifact path is required".to_owned(),
-            ));
-        }
-        let thread_key = tool_host_thread_key(principal_id)?;
-        let call_lock = self.tool_host_call_lock(&thread_key);
-        let result = {
-            let _call_guard = call_lock.lock().await;
-            self.locked_read_sandbox_artifact(&thread_key, principal_id, artifact_path, max_bytes)
-                .await
-        };
-        drop(call_lock);
-        self.tool_host_call_locks
-            .remove_if(thread_key.as_str(), |_, lock| Arc::strong_count(lock) == 1);
-        result
-    }
-
-    async fn locked_read_sandbox_artifact(
-        &self,
-        thread_key: &ThreadKey,
-        principal_id: &str,
-        artifact_path: &str,
-        max_bytes: usize,
-    ) -> Result<SandboxArtifactOutput, SessionRuntimeError> {
-        let artifact_reader = self
-            .sandbox_runtime
-            .artifact_reader
-            .clone()
-            .ok_or_else(|| {
-                SessionRuntimeError::BadRequest(
-                    "artifact retrieval is not supported by the configured sandbox backend"
-                        .to_owned(),
-                )
-            })?;
-        let session = match self.store.get_session(thread_key).await {
-            Ok(session) => session,
-            Err(SessionStoreError::NotFound { .. }) => {
-                return Err(SessionRuntimeError::BadRequest(
-                    "no MCP sandbox exists for this principal".to_owned(),
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if session.iron_control_principal.as_deref() != Some(principal_id) {
-            return Err(SessionRuntimeError::BadRequest(
-                "MCP sandbox principal does not match the requester".to_owned(),
-            ));
-        }
-        let Some(sandbox_id) = session.sandbox_id else {
-            return Err(SessionRuntimeError::BadRequest(
-                "no MCP sandbox is currently assigned to this principal".to_owned(),
-            ));
-        };
-        let id = SandboxId::new(&sandbox_id);
-        require_running_artifact_sandbox(self.sandbox_runtime.manager.status(&id).await?)?;
-        if !self
-            .store
-            .touch_sandbox_activity(thread_key, &sandbox_id)
-            .await?
-        {
-            return Err(SessionRuntimeError::BadRequest(
-                "MCP sandbox assignment changed during artifact retrieval".to_owned(),
-            ));
-        }
-        let artifact = timeout(
-            ARTIFACT_READ_TIMEOUT,
-            artifact_reader(id, artifact_path.to_owned(), max_bytes),
-        )
-        .await
-        .map_err(|_| {
-            SessionRuntimeError::Sandbox(SandboxError::ArtifactRejected(format!(
-                "retrieval timed out after {} seconds",
-                ARTIFACT_READ_TIMEOUT.as_secs()
-            )))
-        })?;
-        let contents = artifact?;
-        self.store
-            .touch_sandbox_activity(thread_key, &sandbox_id)
-            .await?;
-        if contents.len() > max_bytes {
-            return Err(SessionRuntimeError::Sandbox(
-                SandboxError::ArtifactRejected(format!(
-                    "artifact exceeds the {max_bytes}-byte size limit"
-                )),
-            ));
-        }
-        Ok(SandboxArtifactOutput {
-            sandbox_id,
-            contents,
-        })
     }
 
     /// Resolve the principal once and return both the tool lists from its
@@ -1453,19 +1380,57 @@ impl SessionRuntime {
         Ok(principal.id)
     }
 
-    pub fn with_warm_pools(mut self, targets: Vec<WarmPoolTarget>, config: WarmPoolConfig) -> Self {
-        self.warm_pools = self.build_warm_pools(targets, config);
+    /// Configure warm pools. Persona pools resolve against the persona
+    /// registry, so call this after `with_personas`; a pool naming a persona
+    /// that is missing, not allowed for its repo-cache access, or pinned to
+    /// another harness is rejected.
+    pub fn with_warm_pools(
+        mut self,
+        targets: Vec<WarmPoolTarget>,
+        config: WarmPoolConfig,
+    ) -> Result<Self, SessionRuntimeError> {
+        self.warm_pools = self.build_warm_pools(targets, config)?;
         if let Some(pools) = &self.warm_pools {
             pools.manager.clone().spawn_replenisher();
         }
-        self
+        Ok(self)
+    }
+
+    fn warm_pool_persona(
+        &self,
+        target: &WarmPoolTarget,
+    ) -> Result<Option<PersonaContext>, SessionRuntimeError> {
+        let Some(persona_id) = target.persona.as_deref() else {
+            return Ok(None);
+        };
+        let invalid = |reason: String| {
+            SessionRuntimeError::BadRequest(format!(
+                "warm pool for harness {} with repoCache {} and persona {persona_id:?}: {reason}",
+                target.harness,
+                target.repo_cache.as_str()
+            ))
+        };
+        let Some(registry) = self.personas.as_deref() else {
+            return Err(invalid("no persona registry is configured".to_owned()));
+        };
+        let context = registry
+            .context_for_access(persona_id, false, &target.repo_cache)
+            .map_err(invalid)?;
+        if let Some(pinned) = registry.harness_for(persona_id)
+            && pinned != &target.harness
+        {
+            return Err(invalid(format!(
+                "the persona pins harness {pinned}, so no session could claim it"
+            )));
+        }
+        Ok(Some(context))
     }
 
     fn build_warm_pools(
         &self,
         targets: Vec<WarmPoolTarget>,
         config: WarmPoolConfig,
-    ) -> Option<WarmPools> {
+    ) -> Result<Option<WarmPools>, SessionRuntimeError> {
         // Built even with no pools, so ready sandboxes of pools that were
         // removed still get evicted.
         let targets: Vec<_> = targets
@@ -1478,15 +1443,21 @@ impl SessionRuntime {
                     "session sandbox warm pool requested for runtime without a warm sandbox spec"
                 );
             }
-            return None;
+            return Ok(None);
         };
 
         let mut pools = Vec::with_capacity(targets.len());
         let mut keys = Vec::with_capacity(targets.len());
         for target in targets {
-            let spec = warm_pool_spec(&spec_factory, &target);
+            let persona = self.warm_pool_persona(&target)?;
+            let spec = warm_pool_spec(&spec_factory, &target, persona.as_ref());
             let workload_key = sandbox_spec_key(&spec);
-            keys.push((target.harness, target.repo_cache, workload_key.clone()));
+            keys.push(WarmPoolKey {
+                harness: target.harness,
+                repo_cache: target.repo_cache,
+                persona: target.persona,
+                workload_key: workload_key.clone(),
+            });
             pools.push(WarmPool {
                 workload_key,
                 spec_factory: Arc::new(move || spec.clone()),
@@ -1499,7 +1470,7 @@ impl SessionRuntime {
             pools,
             config,
         ));
-        Some(WarmPools { manager, keys })
+        Ok(Some(WarmPools { manager, keys }))
     }
 
     pub fn with_sandbox_capacity(mut self, config: SandboxCapacityConfig) -> Self {
@@ -1883,6 +1854,19 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
     ) -> Result<Vec<String>, SessionRuntimeError> {
+        Ok(self
+            .append_messages_with_steering(thread_key, messages)
+            .await?
+            .message_ids)
+    }
+
+    /// Appends messages and forwards user messages to the thread's active
+    /// execution, reporting whether that steer was delivered.
+    pub async fn append_messages_with_steering(
+        &self,
+        thread_key: &ThreadKey,
+        messages: &[SessionMessageInput],
+    ) -> Result<AppendMessagesOutcome, SessionRuntimeError> {
         let span = info_span!(
             "centaur.api_rs.session.messages.append",
             component = COMPONENT_SESSION_RUNTIME,
@@ -1941,10 +1925,14 @@ impl SessionRuntime {
                 return Err(error);
             }
         };
-        self.forward_messages_to_active_execution(thread_key, messages, &message_ids)
+        let steering = self
+            .forward_messages_to_active_execution(thread_key, messages, &message_ids)
             .await;
         self.spawn_session_title_generation(thread_key);
-        Ok(message_ids)
+        Ok(AppendMessagesOutcome {
+            message_ids,
+            steering,
+        })
     }
 
     fn spawn_session_title_generation(&self, thread_key: &ThreadKey) {
@@ -2071,6 +2059,12 @@ impl SessionRuntime {
                 continue;
             }
             let id = sandbox.id.as_str().to_owned();
+            // Code Mode sandboxes serve no session execution, so idleness cannot
+            // be proven from durable state. A graceful drain leaves them for the
+            // reaper and the next call; a forced drain still stops them.
+            if drain_skips_sandbox(&sandbox, force) {
+                continue;
+            }
             if !force && !self.store.sandbox_is_idle_for_drain(&id).await? {
                 report.busy.push(id);
                 continue;
@@ -2377,16 +2371,29 @@ impl SessionRuntime {
                 );
                 return Ok(execution);
             }
-            // Re-read now that this execution's row is committed: a sandbox
-            // release that ran before it was visible has detached the sandbox
-            // read above, and this turn must not reuse it.
-            let session = self.store.get_session(thread_key).await?;
-            correlation_sandbox_id = session.sandbox_id.clone();
+            // Own the execution's stdout before anything else can fail: every
+            // error from here until the input reaches a sandbox is recorded as
+            // this execution's failure, which requires that ownership. An
+            // unrecorded error would leave the row running with no sandbox
+            // until the orphan scan's grace expires.
             if let Err(error) = self.claim_stdout_owner(&execution.execution_id).await {
                 self.handle_stdout_claim_failure(thread_key, &execution.execution_id, &error)
                     .await;
                 return Err(error);
             }
+            // Re-read now that this execution's row is committed: a sandbox
+            // release that ran before it was visible has detached the sandbox
+            // read above, and this turn must not reuse it.
+            let session = match self.store.get_session(thread_key).await {
+                Ok(session) => session,
+                Err(error) => {
+                    let error = SessionRuntimeError::Store(error);
+                    self.record_execution_failure(thread_key, &execution.execution_id, &error)
+                        .await;
+                    return Err(error);
+                }
+            };
+            correlation_sandbox_id = session.sandbox_id.clone();
             // Until its input reaches a sandbox, this execution belongs to this
             // dispatch, not to a stdout pump left over from an earlier turn.
             let dispatching =
@@ -2431,7 +2438,8 @@ impl SessionRuntime {
                 .await
                 .insert(execution.execution_id.clone(), execution_trace_span.clone());
             record_session_execution_started(&harness_label);
-            self.store
+            if let Err(error) = self
+                .store
                 .append_event(
                     thread_key,
                     Some(&execution.execution_id),
@@ -2444,16 +2452,29 @@ impl SessionRuntime {
                         "max_duration_ms": max_duration_ms,
                     }),
                 )
-                .await?;
+                .await
+            {
+                let error = SessionRuntimeError::Store(error);
+                self.record_execution_failure(thread_key, &execution.execution_id, &error)
+                    .await;
+                return Err(error);
+            }
             let requester_principal_id = self
                 .resolve_requester_principal(thread_key, requester_metadata.as_ref())
                 .await;
             let desired_capabilities = match pre_resolved_sandbox_capabilities {
                 Some(capabilities) => capabilities,
-                None => {
-                    self.resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
-                        .await?
-                }
+                None => match self
+                    .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
+                    .await
+                {
+                    Ok(capabilities) => capabilities,
+                    Err(error) => {
+                        self.record_execution_failure(thread_key, &execution.execution_id, &error)
+                            .await;
+                        return Err(error);
+                    }
+                },
             };
 
             let sandbox_id = match self
@@ -2776,20 +2797,39 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
         message_ids: &[String],
-    ) {
+    ) -> Option<SteeringOutcome> {
         let input_lines = steering_input_lines(thread_key, messages, message_ids);
         if input_lines.is_empty() {
-            return;
+            return None;
         }
 
         let Some(execution) = (match self.store.active_execution_for_thread(thread_key).await {
             Ok(execution) => execution,
             Err(error) => {
                 warn!(%thread_key, %error, "active execution lookup failed during message append");
-                return;
+                return Some(SteeringOutcome {
+                    status: SteeringStatus::NotDelivered,
+                    execution_id: None,
+                });
             }
         }) else {
-            return;
+            info!(
+                component = COMPONENT_SESSION_RUNTIME,
+                event = "session_messages_append_no_active_execution",
+                thread_key = %thread_key,
+                message_count = input_lines.len(),
+                "no active execution to steer; appended messages were stored only"
+            );
+            return Some(SteeringOutcome {
+                status: SteeringStatus::NoActiveExecution,
+                execution_id: None,
+            });
+        };
+        let failed = |status, execution_id: &str| {
+            Some(SteeringOutcome {
+                status,
+                execution_id: Some(execution_id.to_owned()),
+            })
         };
 
         // A steer that lands after the turn ends starts a new turn, which must
@@ -2841,7 +2881,7 @@ impl SessionRuntime {
             Err(error) => {
                 self.record_steering_failure(thread_key, &execution.execution_id, error)
                     .await;
-                return;
+                return failed(SteeringStatus::NotDelivered, &execution.execution_id);
             }
         };
 
@@ -2856,7 +2896,9 @@ impl SessionRuntime {
         {
             self.record_steering_failure(thread_key, &execution.execution_id, error.to_string())
                 .await;
-            return;
+            // Lines are sent one at a time, and a transport error can follow
+            // a write that landed, so the harness may already have the steer.
+            return failed(SteeringStatus::DeliveryUnknown, &execution.execution_id);
         }
 
         if let Err(error) = self
@@ -2876,6 +2918,10 @@ impl SessionRuntime {
         {
             warn!(%thread_key, %error, "failed to record steering delivery");
         }
+        Some(SteeringOutcome {
+            status: SteeringStatus::Delivered,
+            execution_id: Some(execution.execution_id),
+        })
     }
 
     pub async fn interrupt_active_execution(
@@ -3290,21 +3336,29 @@ impl SessionRuntime {
                 }
             }
 
-            // Warm sandboxes are pre-booted per harness and repo-cache
-            // access; any other session needs a cold sandbox.
+            // Warm sandboxes are pre-booted per harness, repo-cache access,
+            // and persona; any other session needs a cold sandbox.
             let warm_pool = self
                 .warm_pools
                 .as_ref()
                 .filter(|pools| boot_mode.uses_warm_pool() && !pools.keys.is_empty())
                 .and_then(|pools| {
-                    if persona_context.is_some() {
-                        record_sandbox_warm_pool_claim("persona_specific");
-                        return None;
-                    }
-                    let workload_key =
-                        pools.workload_key(harness_type, &desired_capabilities.repo_cache);
+                    let persona = persona_context
+                        .as_ref()
+                        .map(|persona| persona.persona_id.as_str());
+                    let workload_key = pools.workload_key(
+                        harness_type,
+                        &desired_capabilities.repo_cache,
+                        persona,
+                    );
                     if workload_key.is_none() {
-                        record_sandbox_warm_pool_claim("no_matching_pool");
+                        // Persona sessions without a pool for their persona
+                        // keep their own result so the gap is visible.
+                        record_sandbox_warm_pool_claim(if persona.is_some() {
+                            "persona_specific"
+                        } else {
+                            "no_matching_pool"
+                        });
                     }
                     Some((&pools.manager, workload_key?))
                 });
@@ -4411,7 +4465,8 @@ impl SandboxRuntime {
                   _execution_id: &str,
                   _harness: &HarnessType,
                   _persona: Option<&PersonaContext>| { spec.clone() };
-        let warm_spec_factory = move |_harness: &HarnessType| warm_spec.clone();
+        let warm_spec_factory =
+            move |_harness: &HarnessType, _persona: Option<&PersonaContext>| warm_spec.clone();
         Self::backend_with_warm_spec_factory(backend, spec_factory, warm_spec_factory)
     }
 
@@ -4426,7 +4481,7 @@ impl SandboxRuntime {
             move |thread_key, _execution_id, harness, persona| {
                 workload.spec(thread_key, harness, persona)
             },
-            move |harness| warm_workload.warm_spec(harness),
+            move |harness, persona| warm_workload.warm_spec(harness, persona),
         );
         runtime.default_harness = default_harness;
         runtime
@@ -4442,7 +4497,6 @@ impl SandboxRuntime {
         Self {
             manager: Arc::new(SandboxManager::new(backend)),
             spec_factory: Arc::new(spec_factory),
-            artifact_reader: None,
             warm_spec_factory: None,
             default_harness: None,
         }
@@ -4458,27 +4512,14 @@ impl SandboxRuntime {
             + Send
             + Sync
             + 'static,
-        W: Fn(&HarnessType) -> SandboxSpec + Send + Sync + 'static,
+        W: Fn(&HarnessType, Option<&PersonaContext>) -> SandboxSpec + Send + Sync + 'static,
     {
         Self {
             manager: Arc::new(SandboxManager::new(backend)),
             spec_factory: Arc::new(spec_factory),
-            artifact_reader: None,
             warm_spec_factory: Some(Arc::new(warm_spec_factory)),
             default_harness: None,
         }
-    }
-
-    /// Add an artifact transport without expanding the portable sandbox backend contract.
-    pub fn with_artifact_reader<F, Fut>(mut self, reader: F) -> Self
-    where
-        F: Fn(SandboxId, String, usize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = SandboxResult<Vec<u8>>> + Send + 'static,
-    {
-        self.artifact_reader = Some(Arc::new(move |id, path, max_bytes| {
-            reader(id, path, max_bytes).boxed()
-        }));
-        self
     }
 }
 
@@ -4516,8 +4557,8 @@ impl SandboxWorkloadMode {
         self.spec_for(Some(thread_key), harness, persona)
     }
 
-    fn warm_spec(&self, harness: &HarnessType) -> SandboxSpec {
-        self.spec_for(None, harness, None)
+    fn warm_spec(&self, harness: &HarnessType, persona: Option<&PersonaContext>) -> SandboxSpec {
+        self.spec_for(None, harness, persona)
     }
 
     fn spec_for(
@@ -4565,8 +4606,12 @@ fn harness_server_subcommand(harness: &HarnessType) -> &'static str {
 
 /// The spec a warm pool boots. Observability is always off so the pool can
 /// serve sessions with and without it; claims grant it when needed.
-fn warm_pool_spec(spec_factory: &WarmHarnessSpecFactory, target: &WarmPoolTarget) -> SandboxSpec {
-    let mut spec = spec_factory(&target.harness);
+fn warm_pool_spec(
+    spec_factory: &WarmHarnessSpecFactory,
+    target: &WarmPoolTarget,
+    persona: Option<&PersonaContext>,
+) -> SandboxSpec {
+    let mut spec = spec_factory(&target.harness, persona);
     apply_sandbox_capabilities(
         &mut spec,
         &SessionSandboxCapabilities {
@@ -5217,6 +5262,31 @@ async fn run_stdout_pump(
                 .map(|execution| execution.execution_id.as_str());
             let Some(output_execution_id) = output_state.execution_for_line(execution_id, &line)
             else {
+                // Output no execution owns never reaches a client: a harness
+                // turn that ran after its execution ended, or a finished
+                // turn's late output while a newer execution runs.
+                let reason = if execution_id.is_some() {
+                    "stale_execution"
+                } else {
+                    "no_active_execution"
+                };
+                record_session_stdout_line_dropped(reason);
+                let turn_id = output_value
+                    .as_ref()
+                    .and_then(|value| turn_ids(value).into_iter().next())
+                    .unwrap_or_default();
+                if output_state.first_drop_for_turn(&turn_id) {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_stdout_line_dropped",
+                        thread_key = %thread_key,
+                        sandbox_id,
+                        reason,
+                        harness_turn_id = %turn_id,
+                        active_execution_id = execution_id.unwrap_or(""),
+                        "dropped sandbox output no execution owns"
+                    );
+                }
                 continue;
             };
             let first_token_execution = active_execution
@@ -5464,9 +5534,20 @@ struct StdoutPumpState {
     turn_execution_by_id: HashMap<String, String>,
     item_execution_by_id: HashMap<String, String>,
     stdout_span_by_execution: HashMap<String, Span>,
+    /// Harness turns whose dropped output was already logged.
+    dropped_turn_ids: HashSet<String>,
 }
 
 impl StdoutPumpState {
+    /// Whether this is the first dropped line of `turn_id`, so each orphaned
+    /// turn logs once rather than once per streamed delta.
+    fn first_drop_for_turn(&mut self, turn_id: &str) -> bool {
+        if self.dropped_turn_ids.len() >= 1024 {
+            self.dropped_turn_ids.clear();
+        }
+        self.dropped_turn_ids.insert(turn_id.to_owned())
+    }
+
     fn execution_for_line(
         &mut self,
         active_execution_id: Option<&str>,
@@ -6048,19 +6129,6 @@ fn should_pause_idle_sandbox(
     )
 }
 
-fn require_running_artifact_sandbox(status: SandboxStatus) -> Result<(), SessionRuntimeError> {
-    match status {
-        SandboxStatus::Running => Ok(()),
-        SandboxStatus::Created | SandboxStatus::Suspended => Err(SessionRuntimeError::BadRequest(
-            "transient artifact cannot be retrieved because the MCP sandbox is not running; run the producing tool again"
-                .to_owned(),
-        )),
-        status => Err(SessionRuntimeError::BadRequest(format!(
-            "MCP sandbox is not available for artifact retrieval: {status:?}"
-        ))),
-    }
-}
-
 fn duration_millis_u64(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
@@ -6338,7 +6406,6 @@ fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::Sandbox(SandboxError::NotFound(_)) => "sandbox_not_found",
         SessionRuntimeError::Sandbox(SandboxError::Unsupported { .. }) => "sandbox_unsupported",
         SessionRuntimeError::Sandbox(SandboxError::NotReady(_)) => "sandbox_not_ready",
-        SessionRuntimeError::Sandbox(SandboxError::ArtifactRejected(_)) => "artifact_rejected",
         SessionRuntimeError::Sandbox(SandboxError::Io { .. }) => "sandbox_io",
         SessionRuntimeError::Sandbox(SandboxError::Backend { .. }) => "sandbox_backend",
         SessionRuntimeError::Sandbox(SandboxError::InvalidSpec(_)) => "sandbox_invalid_spec",
@@ -7135,6 +7202,9 @@ fn steering_input_line(
             "message_id": message_id,
             "metadata": message.metadata.clone(),
         },
+        // The harness names the steer's userMessage item with it, tying the
+        // item in the execution's output to the session message.
+        "client_user_message_id": message_id,
         "message": {
             "role": message.role.as_ref(),
             "content": message.parts.clone(),
@@ -7992,35 +8062,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_host_request_serializes_cli_arguments() {
-        let request = ToolHostRequest {
-            id: "request".to_owned(),
-            tool: "demo".to_owned(),
-            invocation: ToolHostInvocation::V2 {
-                argv: vec![
-                    "search".to_owned(),
-                    " spaced query ".to_owned(),
-                    String::new(),
-                ],
-            },
-            principal_id: "prn_test".to_owned(),
-            token_id: None,
-            timeout_seconds: 120,
-        };
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            serde_json::json!({
-                "id": "request",
-                "tool": "demo",
-                "mode": "v2",
-                "argv": ["search", " spaced query ", ""],
-                "principal_id": "prn_test",
-                "timeout_seconds": 120,
-            })
-        );
-    }
-
-    #[test]
     fn unavailable_requested_persona_uses_deployment_fallback() {
         let default_registry = PersonaRegistry::new(
             [PersonaDefinition {
@@ -8741,22 +8782,6 @@ mod tests {
     }
 
     #[test]
-    fn artifact_retrieval_requires_a_running_sandbox() {
-        assert!(require_running_artifact_sandbox(SandboxStatus::Running).is_ok());
-        for status in [SandboxStatus::Created, SandboxStatus::Suspended] {
-            let error = require_running_artifact_sandbox(status).unwrap_err();
-            assert!(error.to_string().contains("transient artifact"));
-        }
-        for status in [
-            SandboxStatus::Stopped,
-            SandboxStatus::Gone,
-            SandboxStatus::Unknown("unavailable".to_owned()),
-        ] {
-            assert!(require_running_artifact_sandbox(status).is_err());
-        }
-    }
-
-    #[test]
     fn existing_sandbox_action_repairs_or_replaces_non_attachable_assignments() {
         assert_eq!(
             existing_sandbox_action(&SandboxStatus::Running),
@@ -8897,7 +8922,16 @@ mod tests {
         assert_eq!(value["thread_key"], "cli:test-steering");
         assert_eq!(value["trace_metadata"]["action"], "steer_active_execution");
         assert_eq!(value["trace_metadata"]["message_id"], "msg-user");
+        assert_eq!(value["client_user_message_id"], "msg-user");
         assert_eq!(value["message"]["content"][0]["text"], "steer now");
+    }
+
+    #[test]
+    fn stdout_pump_logs_each_dropped_turn_once() {
+        let mut state = StdoutPumpState::default();
+        assert!(state.first_drop_for_turn("turn-1"));
+        assert!(!state.first_drop_for_turn("turn-1"));
+        assert!(state.first_drop_for_turn("turn-2"));
     }
 
     #[test]
@@ -8973,7 +9007,7 @@ mod tests {
         let spec = workload.spec(&thread_key, &HarnessType::Codex, None);
         assert_eq!(spec.resources, Some(resources.clone()));
         assert_eq!(
-            workload.warm_spec(&HarnessType::Codex).resources,
+            workload.warm_spec(&HarnessType::Codex, None).resources,
             Some(resources)
         );
 
@@ -9013,10 +9047,18 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(
-            env_value(&workload.warm_spec(&HarnessType::Codex), "AGENT_PERSONA"),
+            env_value(
+                &workload.warm_spec(&HarnessType::Codex, None),
+                "AGENT_PERSONA"
+            ),
             None
         );
-        assert!(workload.warm_spec(&HarnessType::Codex).files.is_empty());
+        assert!(
+            workload
+                .warm_spec(&HarnessType::Codex, None)
+                .files
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9029,7 +9071,7 @@ mod tests {
         let thread_key = ThreadKey::parse("chat:C123:1780000000.000000").unwrap();
 
         let claimed_spec = workload.spec(&thread_key, &HarnessType::ClaudeCode, None);
-        let warm_spec = workload.warm_spec(&HarnessType::Codex);
+        let warm_spec = workload.warm_spec(&HarnessType::Codex, None);
 
         assert_eq!(
             env_value(&claimed_spec, "CENTAUR_THREAD_KEY"),
@@ -9092,7 +9134,7 @@ mod tests {
         );
 
         assert_eq!(
-            workload.warm_spec(&HarnessType::ClaudeCode).args,
+            workload.warm_spec(&HarnessType::ClaudeCode, None).args,
             vec!["harness-server", "claude-code"],
             "a warm pool boots its own harness, not the workload default"
         );
@@ -9539,7 +9581,7 @@ mod tests {
         }
     }
 
-    fn env_value<'a>(spec: &'a SandboxSpec, name: &str) -> Option<&'a str> {
+    pub(super) fn env_value<'a>(spec: &'a SandboxSpec, name: &str) -> Option<&'a str> {
         spec.env
             .iter()
             .find(|env| env.name == name)
@@ -9586,6 +9628,40 @@ mod adoption_tests {
 
     #[derive(Clone, Copy)]
     struct AdmissionProbeRegistrar;
+
+    /// Fails every principal lookup, as when iron-control is unreachable.
+    #[derive(Clone, Copy)]
+    struct UnreachablePolicyRegistrar;
+
+    #[async_trait::async_trait]
+    impl SessionPrincipalRegistrar for UnreachablePolicyRegistrar {
+        async fn register_session(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Principal, IronControlError> {
+            Ok(test_principal("prn_test"))
+        }
+
+        async fn register_requester(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Option<Principal>, IronControlError> {
+            Ok(None)
+        }
+
+        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+            Err(IronControlError::Status {
+                method: "GET".to_owned(),
+                path: format!("/api/v1/principals/{principal}"),
+                status: 503,
+                body: "unavailable".to_owned(),
+            })
+        }
+    }
 
     #[async_trait::async_trait]
     impl SessionPrincipalRegistrar for AdmissionProbeRegistrar {
@@ -10771,6 +10847,54 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn append_messages_reports_no_active_execution_to_steer() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:steer-none-{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        let runtime = runtime_with(
+            &store,
+            Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new())),
+        );
+        let message = |role| SessionMessageInput {
+            client_message_id: None,
+            role,
+            parts: vec![json!({"type": "text", "text": "after the turn ended"})],
+            metadata: json!({}),
+        };
+
+        let outcome = runtime
+            .append_messages_with_steering(&thread_key, &[message(MessageRole::User)])
+            .await
+            .expect("append user message");
+        assert_eq!(
+            outcome.steering,
+            Some(SteeringOutcome {
+                status: SteeringStatus::NoActiveExecution,
+                execution_id: None,
+            })
+        );
+
+        let outcome = runtime
+            .append_messages_with_steering(&thread_key, &[message(MessageRole::Assistant)])
+            .await
+            .expect("append assistant message");
+        assert_eq!(outcome.steering, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn append_messages_generates_missing_session_title_once() {
         let Some(store) = test_store().await else {
             return;
@@ -10899,7 +11023,8 @@ mod adoption_tests {
     }
 
     /// A codex session with an execution, served by a runtime with one codex
-    /// warm pool (built without the replenisher) per listed repo-cache access.
+    /// warm pool (built without the replenisher) per listed repo-cache access
+    /// and optional persona. The runtime's registry has an `eng` persona.
     struct WarmPoolCase {
         store: PgSessionStore,
         thread_key: ThreadKey,
@@ -10908,8 +11033,37 @@ mod adoption_tests {
         runtime: SessionRuntime,
     }
 
+    fn warm_pool_case_personas() -> PersonaRegistry {
+        PersonaRegistry::new(
+            [PersonaDefinition {
+                id: "eng".to_owned(),
+                source_root: "/repo/tools".to_owned(),
+                source_path: "/repo/tools/personas/eng".to_owned(),
+                source_ref: Some("abc123".to_owned()),
+                prompt_hash: "sha256:eng".to_owned(),
+                prompt: "eng persona prompt".to_owned(),
+                models: BTreeMap::new(),
+                harness: None,
+            }],
+            None,
+            vec!["/repo/tools".to_owned()],
+        )
+        .unwrap()
+    }
+
     impl WarmPoolCase {
         async fn new(store: &PgSessionStore, repo_cache_pools: &[SessionRepoCacheAccess]) -> Self {
+            let pools: Vec<_> = repo_cache_pools
+                .iter()
+                .map(|repo_cache| (repo_cache.clone(), None))
+                .collect();
+            Self::with_pools(store, &pools).await
+        }
+
+        async fn with_pools(
+            store: &PgSessionStore,
+            pools: &[(SessionRepoCacheAccess, Option<&str>)],
+        ) -> Self {
             let thread_key =
                 ThreadKey::parse(format!("test:warm-{}", uuid::Uuid::new_v4())).unwrap();
             store
@@ -10943,29 +11097,36 @@ mod adoption_tests {
                             SANDBOX_REPOS_MOUNT_PATH,
                         ))
                     },
-                    move |harness| {
-                        SandboxSpec::new("mock")
-                            .env("WARM_POOL_TEST_MARKER", marker.as_str())
-                            .env("WARM_POOL_TEST_HARNESS", harness.to_string())
+                    move |harness, persona| {
+                        apply_persona_spec(
+                            SandboxSpec::new("mock")
+                                .env("WARM_POOL_TEST_MARKER", marker.as_str())
+                                .env("WARM_POOL_TEST_HARNESS", harness.to_string()),
+                            persona,
+                        )
                     },
                 ),
                 TestSessionPrincipalRegistrar,
-            );
-            runtime.warm_pools = runtime.build_warm_pools(
-                repo_cache_pools
-                    .iter()
-                    .map(|repo_cache| WarmPoolTarget {
-                        harness: HarnessType::Codex,
-                        repo_cache: repo_cache.clone(),
-                        size: 1,
-                    })
-                    .collect(),
-                WarmPoolConfig {
-                    replenish_interval: Duration::from_secs(60),
-                    bootstrap_iron_control_principal: "prn_test_bootstrap".to_owned(),
-                    max_running_sandboxes: None,
-                },
-            );
+            )
+            .with_personas(warm_pool_case_personas());
+            runtime.warm_pools = runtime
+                .build_warm_pools(
+                    pools
+                        .iter()
+                        .map(|(repo_cache, persona)| WarmPoolTarget {
+                            harness: HarnessType::Codex,
+                            repo_cache: repo_cache.clone(),
+                            persona: persona.map(str::to_owned),
+                            size: 1,
+                        })
+                        .collect(),
+                    WarmPoolConfig {
+                        replenish_interval: Duration::from_secs(60),
+                        bootstrap_iron_control_principal: "prn_test_bootstrap".to_owned(),
+                        max_running_sandboxes: None,
+                    },
+                )
+                .expect("build warm pools");
             Self {
                 store: store.clone(),
                 thread_key,
@@ -10975,20 +11136,30 @@ mod adoption_tests {
             }
         }
 
-        fn pool_key(&self, repo_cache: &SessionRepoCacheAccess) -> String {
+        fn pool_key(&self, repo_cache: &SessionRepoCacheAccess, persona: Option<&str>) -> String {
             self.runtime
                 .warm_pools
                 .as_ref()
-                .and_then(|pools| pools.workload_key(&HarnessType::Codex, repo_cache))
+                .and_then(|pools| pools.workload_key(&HarnessType::Codex, repo_cache, persona))
                 .expect("configured warm pool")
                 .to_owned()
         }
 
         /// Insert a ready warm sandbox into the pool for `repo_cache`.
         async fn insert_ready(&self, repo_cache: &SessionRepoCacheAccess) -> String {
+            self.insert_ready_for(repo_cache, None).await
+        }
+
+        /// Insert a ready warm sandbox into the pool for `repo_cache` and
+        /// `persona`.
+        async fn insert_ready_for(
+            &self,
+            repo_cache: &SessionRepoCacheAccess,
+            persona: Option<&str>,
+        ) -> String {
             let sandbox_id = format!("warm-sbx-{}", uuid::Uuid::new_v4());
             self.store
-                .insert_ready_warm_sandbox(&sandbox_id, &self.pool_key(repo_cache))
+                .insert_ready_warm_sandbox(&sandbox_id, &self.pool_key(repo_cache, persona))
                 .await
                 .expect("insert warm sandbox");
             sandbox_id
@@ -11003,12 +11174,20 @@ mod adoption_tests {
         }
 
         async fn ensure(&self, desired: &SessionSandboxCapabilities) -> String {
+            self.ensure_with_persona(desired, None).await
+        }
+
+        async fn ensure_with_persona(
+            &self,
+            desired: &SessionSandboxCapabilities,
+            persona_id: Option<&str>,
+        ) -> String {
             let session = self.store.get_session(&self.thread_key).await.unwrap();
             self.runtime
                 .ensure_session_sandbox(EnsureSessionSandboxRequest {
                     thread_key: &self.thread_key,
                     harness_type: &HarnessType::Codex,
-                    persona_id: None,
+                    persona_id,
                     existing_sandbox_id: session.sandbox_id.as_deref(),
                     existing_sandbox_capabilities: session.sandbox_capabilities.as_ref(),
                     iron_control_principal: None,
@@ -11133,6 +11312,193 @@ mod adoption_tests {
         reset_test_store(&store).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persona_session_claims_its_persona_pool() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let case = WarmPoolCase::with_pools(
+            &store,
+            &[
+                (SessionRepoCacheAccess::All, None),
+                (SessionRepoCacheAccess::All, Some("eng")),
+            ],
+        )
+        .await;
+        assert_ne!(
+            case.pool_key(&SessionRepoCacheAccess::All, None),
+            case.pool_key(&SessionRepoCacheAccess::All, Some("eng")),
+            "persona pools boot a distinct spec"
+        );
+        let plain_sandbox = case.insert_ready(&SessionRepoCacheAccess::All).await;
+        let eng_sandbox = case
+            .insert_ready_for(&SessionRepoCacheAccess::All, Some("eng"))
+            .await;
+
+        assert_eq!(
+            case.ensure_with_persona(&default_capabilities(), Some("eng"))
+                .await,
+            eng_sandbox
+        );
+
+        assert!(case.backend.created_specs().is_empty());
+        assert_eq!(case.warm_status(&plain_sandbox).await, "ready");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persona_and_plain_sessions_do_not_share_pools() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let case =
+            WarmPoolCase::with_pools(&store, &[(SessionRepoCacheAccess::All, Some("eng"))]).await;
+        let eng_sandbox = case
+            .insert_ready_for(&SessionRepoCacheAccess::All, Some("eng"))
+            .await;
+
+        assert_eq!(case.ensure(&default_capabilities()).await, "mock-sbx");
+        assert_eq!(case.warm_status(&eng_sandbox).await, "ready");
+
+        let plain = WarmPoolCase::new(&store, &[SessionRepoCacheAccess::All]).await;
+        let plain_sandbox = plain.insert_ready(&SessionRepoCacheAccess::All).await;
+        assert_eq!(
+            plain
+                .ensure_with_persona(&default_capabilities(), Some("eng"))
+                .await,
+            "mock-sbx"
+        );
+        assert_eq!(plain.warm_status(&plain_sandbox).await, "ready");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persona_warm_pools_reject_unusable_personas() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with_personas(&store, backend.clone());
+        let build = |runtime: &SessionRuntime,
+                     harness: HarnessType,
+                     repo_cache: SessionRepoCacheAccess,
+                     persona: &str| {
+            runtime
+                .build_warm_pools(
+                    vec![WarmPoolTarget {
+                        harness,
+                        repo_cache,
+                        persona: Some(persona.to_owned()),
+                        size: 1,
+                    }],
+                    WarmPoolConfig {
+                        replenish_interval: Duration::from_secs(60),
+                        bootstrap_iron_control_principal: "prn_test_bootstrap".to_owned(),
+                        max_running_sandboxes: None,
+                    },
+                )
+                .map(|pools| pools.is_some())
+        };
+
+        assert!(matches!(
+            build(
+                &runtime,
+                HarnessType::Codex,
+                SessionRepoCacheAccess::All,
+                "eng"
+            ),
+            Ok(true)
+        ));
+        assert!(
+            build(
+                &runtime,
+                HarnessType::Codex,
+                SessionRepoCacheAccess::All,
+                "missing"
+            )
+            .is_err(),
+            "unknown personas are rejected"
+        );
+        assert!(
+            build(
+                &runtime,
+                HarnessType::Codex,
+                SessionRepoCacheAccess::All,
+                "pinned"
+            )
+            .is_err(),
+            "a pool on a harness the persona does not run is rejected"
+        );
+        assert!(matches!(
+            build(
+                &runtime,
+                HarnessType::ClaudeCode,
+                SessionRepoCacheAccess::All,
+                "pinned"
+            ),
+            Ok(true)
+        ));
+        assert!(
+            build(
+                &runtime,
+                HarnessType::Codex,
+                SessionRepoCacheAccess::Public,
+                "eng"
+            )
+            .is_err(),
+            "personas outside public source roots cannot back public pools"
+        );
+        let without_registry = runtime_with(&store, backend);
+        assert!(
+            build(
+                &without_registry,
+                HarnessType::Codex,
+                SessionRepoCacheAccess::All,
+                "eng"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn persona_warm_pool_spec_carries_the_persona() {
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let workload = SandboxWorkloadMode::codex_app_server(
+            "centaur-agent:latest",
+            Vec::new(),
+            HarnessType::Codex,
+        );
+        let runtime = SandboxRuntime::backend_with_workload(backend, workload);
+        let persona = warm_pool_case_personas()
+            .context_for_access("eng", false, &SessionRepoCacheAccess::All)
+            .unwrap();
+        let spec = warm_pool_spec(
+            &runtime.warm_spec_factory.expect("warm spec factory"),
+            &WarmPoolTarget {
+                harness: HarnessType::Codex,
+                repo_cache: SessionRepoCacheAccess::All,
+                persona: Some("eng".to_owned()),
+                size: 1,
+            },
+            Some(&persona),
+        );
+
+        assert_eq!(crate::tests::env_value(&spec, "AGENT_PERSONA"), Some("eng"));
+        assert_eq!(
+            crate::tests::env_value(&spec, "CENTAUR_PERSONA_PROMPT_HASH"),
+            Some("sha256:eng")
+        );
+        assert_eq!(crate::tests::env_value(&spec, "CENTAUR_THREAD_KEY"), None);
+        assert!(
+            spec.files
+                .iter()
+                .any(|file| file.target_path.ends_with("/AGENTS_PERSONA.md"))
+        );
+    }
+
     #[test]
     fn warm_pool_specs_boot_without_observability() {
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
@@ -11147,8 +11513,10 @@ mod adoption_tests {
             &WarmPoolTarget {
                 harness: HarnessType::ClaudeCode,
                 repo_cache: SessionRepoCacheAccess::Public,
+                persona: None,
                 size: 1,
             },
+            None,
         );
 
         assert_eq!(spec.args, vec!["harness-server", "claude-code"]);
@@ -12975,6 +13343,72 @@ mod adoption_tests {
             .fail_execution_if_active(&execution_id, "test cleanup")
             .await
             .expect("terminalize execution");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_error_before_a_sandbox_fails_the_execution_at_once() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:dispatch-error-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(backend.clone(), SandboxSpec::new("mock")),
+            UnreachablePolicyRegistrar,
+        );
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        store
+            .set_iron_control_principal(&thread_key, Some("prn_unreachable"))
+            .await
+            .expect("set principal");
+
+        // The driver claims the execution and then cannot resolve the
+        // principal's sandbox policy. The turn must fail with that error now,
+        // not stay running until the orphan scan fails it as a restart orphan.
+        let execution = runtime
+            .enqueue_session_execution(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: None,
+                    metadata: None,
+                    input_lines: vec![
+                        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
+                            .to_owned(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .expect("enqueue execution");
+        wait_for_event(&store, &thread_key, "session.execution_failed").await;
+        let failed = store
+            .latest_execution_for_thread(&thread_key)
+            .await
+            .expect("load execution")
+            .expect("execution exists");
+        assert_eq!(failed.execution_id, execution.execution_id);
+        assert_eq!(failed.status, ExecutionStatus::Failed);
+        let error = failed.error.expect("failure recorded");
+        assert!(error.contains("503"), "unexpected error: {error}");
+        assert_eq!(
+            backend.opens(),
+            0,
+            "no sandbox is opened for a failed dispatch"
+        );
         reset_test_store(&store).await;
     }
 }
