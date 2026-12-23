@@ -839,7 +839,7 @@ An SSH key secret is a private key that `iron-proxy` presents to a deployment-al
 
 The private key is one [secret source](#secret-sources). A `control_plane` key must be an unencrypted Ed25519, RSA, or ECDSA private key; its public key is derived on save. Other source types resolve on the proxy host, so `public_key` is required for them.
 
-A personal key (`personal: true`) belongs to a Console user, who manages it from **Integrations → SSH key**. Saving it grants it to that user's `console_user` principal and to the `slack_dm` principal of their single verified Slack identity. It reaches any other principal or role only through an explicit grant. The API can read and delete personal keys but cannot update them (`403`).
+A personal key (`personal: true`) belongs to a Console user, who manages it from **Integrations → SSH key**. Saving it grants it to that user's unified `user` principal. It reaches any other principal or role only through an explicit grant. The API can read and delete personal keys but cannot update them (`403`).
 
 ### Attributes
 
@@ -1208,7 +1208,7 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
 
 ### Sandbox-delegated console access
 
-An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
+An active admin Console user's default-bot 1:1 Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `user` principal linked to that active admin on a default-bot Slack DM turn. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
 
 The plain sandbox resources above (`permissions`, `oauth_apps`, `scheduled_tasks`, and `skills`) keep their entitlement-only behavior. There is no `/api/v1/sandbox/admin/*` namespace.
 
@@ -1291,14 +1291,14 @@ system-managed `infra` role.
 | `slack_channel_id` | optional | First-class Slack conversation identity. |
 | `slack_team_id` | optional | First-class Slack team or enterprise scope. |
 | `slack_email` | optional | First-class Slack email identity. |
-| `console_user_id` | optional | Database ID of the associated Console user. A `slack_dm` principal is linked automatically when an explicitly supplied `slack_email` matches a Console user's email. |
+| `console_user_id` | optional | Database ID of the associated Console user. Required for `user` principals (1:1 with `users`; Slack identities live in `user_identities`) and forbidden on all other kinds. |
 | `labels`     | optional    | Extensible metadata. Identity is read from the first-class fields, not from labels with matching names. |
 | `slack_channel_permissions` | optional | Direct permissions owned by the principal. Full replacement when present on create or update. |
 | `effective_slack_channel_permissions` | response only | Direct permissions merged with permissions inherited from assigned roles. |
 
-Known kinds are `unknown`, `user`, `console_user`, `workflow`,
-`slack_channel`, `slack_dm`, `discord_channel`, `linear_issue`, `teams_user`,
-and `teams_conversation`. Use one of these values for the `kind` field.
+Known kinds are `unknown`, `user`, `external_slack_user`, `workflow`,
+`slack_channel`, `discord_channel`, `linear_issue`, `github_user`, `teams_user`,
+`teams_conversation`, and `bot`. Use one of these values for the `kind` field.
 
 ### Operations
 
@@ -1571,14 +1571,14 @@ To create a task for the requester instead, a Slack channel session sends `data.
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/sandbox/scheduled_tasks` | List the linked user's tasks. |
 | `GET` | `/api/v1/sandbox/scheduled_tasks/:id` | Read one owned task by `tsk_...` OID. |
-| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, `data.enabled`, `data.harness`, `data.model`, `data.reasoning`, and `data.owner` (`me`). |
-| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` to `null` or an empty string to make the task manual-only, and `data.harness`, `data.model`, or `data.reasoning` to `null` or an empty string to use the default. |
+| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, `data.run_at` (future RFC 3339 timestamp with timezone for a one-shot task, mutually exclusive with `data.cron_expression`), `data.enabled`, `data.harness`, `data.model`, `data.reasoning`, and `data.owner` (`me`). |
+| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` or `data.run_at` to `null` or an empty string to make the task manual-only, and `data.harness`, `data.model`, or `data.reasoning` to `null` or an empty string to use the default. |
 | `DELETE` | `/api/v1/sandbox/scheduled_tasks/:id` | Delete an owned task. Returns `204`. |
 | `POST` | `/api/v1/sandbox/scheduled_tasks/:id/run` | Start an immediate run. Returns `202` with the task, `queued: true`, and the workflow `run_id`. Disabled tasks, and tasks whose owner can no longer deliver to the destination, return `422`; `503` means the run could not be started. |
 
 The admin API also exposes `GET /api/v1/scheduled_tasks/:id` for scheduled workflows to read the task's current ID, enabled state, and delivery channel. It requires an active admin API key, returns `404` for deleted tasks, and sets `Cache-Control: no-store`.
 
-Responses include the task's optional cron expression, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit `cron_expression` when creating a manual-only task, or pass `cron_expression: ""` to `update_scheduled_task` to remove an existing recurring schedule.
+Responses include the task's optional cron expression, optional one-shot `run_at`, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit both `cron_expression` and `run_at` when creating a manual-only task, pass `run_at` for a one-shot task, or pass `cron_expression: ""` / `run_at: ""` to `update_scheduled_task` to remove an existing schedule.
 
 ## Skills
 
@@ -2057,7 +2057,7 @@ Console-only actions:
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/v1/console/principals` | Paginated list of console principal payloads (below). `q` matches `name` or `foreign_id` case-insensitively; `sort=name` orders by `name` (unnamed last), then creation time (any other `sort` returns `400`). `labels[k]=v` optional. |
+| `GET` | `/api/v1/console/principals` | Paginated list of console principal payloads (below). `q` matches `name` or `foreign_id` case-insensitively; `kind` / `kind[]` filters to one or more principal kinds (any unknown kind returns `400`); `sort=name` orders by `name` (unnamed last), then creation time (any other `sort` returns `400`). `labels[k]=v` optional. |
 | `GET` | `/api/v1/console/principals/:id` | One console principal payload by OID. |
 | `POST` | `/api/v1/console/principals` | Create, as the bearer `POST`. |
 | `PUT`/`PATCH` | `/api/v1/console/principals/:id` | [Upsert](#upsert-put--patch), as the bearer endpoint (the SPA sends only the changed fields, e.g. sandbox access). |
@@ -2348,7 +2348,8 @@ Write bodies take `data` with:
 | Field | Notes |
 |---|---|
 | `name`, `prompt`, `enabled` | Same validation as the sandbox endpoints. |
-| `schedule_preset` | `manual`, `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim, in the grammar above). Omitted keeps the stored schedule. |
+| `schedule_preset` | `manual`, `once` (uses `run_at`), `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim, in the grammar above). Omitted keeps the stored schedule. |
+| `run_at` | For `once`: an RFC 3339 timestamp with timezone in the future (e.g. `"2026-06-01T16:00:00Z"`). Once the task runs, `next_run_at` clears to `null` and it does not run again. |
 | `custom_days`, `custom_time` | For `custom`: weekday values `"1"`..`"6"` and `"0"` (Sunday), plus `"HH:MM"`. Missing days or time returns `422` on `cron_expression`. |
 | `delivery_mode` | `dm` delivers to the author's linked Slack DM and ignores `delivery_channel`; `channel` uses `delivery_channel`. A destination the author's Slack permissions do not allow returns `422` on `delivery_channel`. |
 | `harness`, `model`, `reasoning` | Same validation as the sandbox endpoints. `null` or an empty string uses the default; omitted keeps the stored value. |
@@ -2360,7 +2361,7 @@ Write bodies take `data` with:
     "author_id": "usr_...", "principal_id": null,
     "delivery_channel": "C0123456789", "delivery_mode": "channel", "delivery_name": "#support",
     "direct_message_user_id": "U0123456789",
-    "cron_expression": "0 9 * * *", "timezone": "America/Los_Angeles",
+    "cron_expression": "0 9 * * *", "run_at": null, "timezone": "America/Los_Angeles",
     "schedule_preset": "daily", "schedule_label": "Daily at 9:00 PT",
     "custom_days": ["0", "1", "2", "3", "4", "5", "6"], "custom_time": "09:00",
     "enabled": true, "harness": null, "model": null, "reasoning": "high",
