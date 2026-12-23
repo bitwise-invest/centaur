@@ -56,6 +56,12 @@ struct Manifest {
     #[serde(default)]
     #[expect(dead_code, reason = "validated here, consumed by the control plane")]
     optional_secrets: Vec<toml::Value>,
+    /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
+    #[serde(default)]
+    as_of: bool,
+    /// Whether this connector is exposed only in MCP Code Mode (`serve`).
+    #[serde(default)]
+    mcp_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -82,6 +88,12 @@ pub struct Connector {
     pub functions: Vec<Function>,
     /// `.d.ts` text for the module, with the `ctx` parameter removed.
     pub declarations: String,
+    /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
+    #[serde(skip)]
+    pub as_of: bool,
+    /// Whether this connector is exposed only in MCP Code Mode (`serve`).
+    #[serde(skip)]
+    pub mcp_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,16 +106,25 @@ pub struct Catalog {
     pub revision: String,
     /// Whether this catalog keeps `@requires files` functions.
     pub files: bool,
+    /// Whether this catalog keeps `mcp_only = true` connectors.
+    pub include_mcp_only: bool,
     /// One BM25 document per connector function, built with the catalog.
     search: Index,
 }
 
 impl Catalog {
-    /// Load every connector under `roots`. Later roots shadow earlier ones by
-    /// connector name, matching overlay order. `files` is whether the runner
-    /// has the files capability; without it, `@requires files` functions are
-    /// left out.
+    /// Load every non-MCP-only connector under `roots`. Later roots shadow
+    /// earlier ones by connector name, matching overlay order. `files` is
+    /// whether the runner has the files capability; without it,
+    /// `@requires files` functions are left out.
+    #[cfg(test)]
     pub fn load(roots: &[PathBuf], files: bool) -> Result<Self> {
+        Self::load_with_mcp(roots, files, false)
+    }
+
+    /// Load connectors under `roots`, optionally including `mcp_only = true`
+    /// connectors (only enabled by MCP Code Mode `serve`).
+    pub fn load_with_mcp(roots: &[PathBuf], files: bool, include_mcp_only: bool) -> Result<Self> {
         // Hash before reading anything. A file that changes during the load
         // then leaves the recorded revision behind the tree, so the next
         // reload check sees a difference and loads again; hashing afterwards
@@ -163,9 +184,13 @@ impl Catalog {
                 }
             }
         }
-        // After shadowing, so an overlay that only offers file functions
-        // still hides the connector it shadows.
+        // After shadowing, so an overlay that only offers file functions or
+        // marks a connector `mcp_only` still hides the connector it shadows.
         connectors.retain(|name, (connector, _)| {
+            if connector.mcp_only && !include_mcp_only {
+                tracing::info!(connector = %name, "connector is mcp_only; leaving it out");
+                return false;
+            }
             let keep = !connector.functions.is_empty();
             if !keep {
                 tracing::info!(connector = %name, "every function needs files; leaving the connector out");
@@ -211,18 +236,23 @@ impl Catalog {
             libs: Arc::new(lib_bytecode),
             revision,
             files,
+            include_mcp_only,
             search,
         })
     }
 
     /// Connectors visible under a policy; no policy means all of them.
+    /// When `require_as_of` is true, only connectors declaring `as_of = true`
+    /// in their manifest are included.
     pub fn visible<'a>(
         &'a self,
         policy: Option<&'a Policy>,
+        require_as_of: bool,
     ) -> impl Iterator<Item = &'a Connector> + 'a {
-        self.connectors
-            .values()
-            .filter(move |connector| policy.is_none_or(|policy| policy.allows(&connector.name)))
+        self.connectors.values().filter(move |connector| {
+            (!require_as_of || connector.as_of)
+                && policy.is_none_or(|policy| policy.allows(&connector.name))
+        })
     }
 
     /// The connector a request names exactly, when the policy makes it
@@ -231,15 +261,16 @@ impl Catalog {
         &'a self,
         requested: &str,
         policy: Option<&'a Policy>,
+        require_as_of: bool,
     ) -> Option<&'a Connector> {
-        self.visible(policy)
+        self.visible(policy, require_as_of)
             .find(|connector| connector.name == requested)
     }
 
     /// The brief an agent reads before writing a cell.
-    pub fn brief(&self, policy: Option<&Policy>) -> String {
+    pub fn brief(&self, policy: Option<&Policy>, require_as_of: bool) -> String {
         let mut out = String::new();
-        for connector in self.visible(policy) {
+        for connector in self.visible(policy, require_as_of) {
             out.push_str(&connector_brief(connector));
             out.push('\n');
         }
@@ -248,12 +279,25 @@ impl Catalog {
 
     /// BM25 search over the catalog, keeping only connectors the policy makes
     /// visible, then truncating to `limit`.
-    pub fn search(&self, query: &str, limit: usize, policy: Option<&Policy>) -> Vec<Hit> {
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        policy: Option<&Policy>,
+        require_as_of: bool,
+    ) -> Vec<Hit> {
         self.search
             .ranked(query)
             .into_iter()
             .filter_map(|(index, _)| self.search.documents().get(index))
-            .filter(|document| policy.is_none_or(|policy| policy.allows(&document.connector)))
+            .filter(|document| {
+                (!require_as_of
+                    || self
+                        .connectors
+                        .get(&document.connector)
+                        .is_some_and(|connector| connector.as_of))
+                    && policy.is_none_or(|policy| policy.allows(&document.connector))
+            })
             .take(limit)
             .map(Document::hit)
             .collect()
@@ -417,6 +461,8 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
         bytecode: Arc::from([]),
         functions: compiled.functions,
         declarations: compiled.declarations,
+        as_of: manifest.as_of,
+        mcp_only: manifest.mcp_only,
     };
     Ok((connector, compiled.imports, compiled.js))
 }
@@ -780,33 +826,7 @@ fn render(
 /// the connector's name exactly, so `google-docs` does not match `google_docs`.
 /// No policy, or neither list set, means every connector. Nothing here
 /// authorizes a credential: iron-proxy only injects what a principal holds.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Policy {
-    #[serde(default)]
-    pub allowlist: Option<Vec<String>>,
-    #[serde(default)]
-    pub blocklist: Option<Vec<String>>,
-}
-
-impl Policy {
-    /// An allowlist only, from the CLI's `--tools` or the request's `tools`.
-    pub fn from_allowlist(names: Vec<String>) -> Self {
-        Self {
-            allowlist: Some(names),
-            blocklist: None,
-        }
-    }
-
-    /// Not blocklisted, and allowlisted when there is an allowlist.
-    pub fn allows(&self, name: &str) -> bool {
-        let listed = |entries: &Option<Vec<String>>| {
-            entries
-                .as_deref()
-                .is_some_and(|entries| entries.iter().any(|entry| entry == name))
-        };
-        !listed(&self.blocklist) && (self.allowlist.is_none() || listed(&self.allowlist))
-    }
-}
+pub use centaur_codemode_protocol::token::ToolPolicy as Policy;
 
 #[cfg(test)]
 mod tests {
@@ -974,7 +994,10 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
 
         let with = Catalog::load(&roots, true).unwrap();
         assert_eq!(with.connectors["demo"].functions.len(), 4);
-        assert_eq!(with.search("save something", 8, None)[0].function, "save");
+        assert_eq!(
+            with.search("save something", 8, None, false)[0].function,
+            "save"
+        );
 
         let without = Catalog::load(&roots, false).unwrap();
         let demo = &without.connectors["demo"];
@@ -988,7 +1011,7 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
         assert!(demo.declarations.contains("function list"));
         assert!(
             without
-                .search("save something", 8, None)
+                .search("save something", 8, None, false)
                 .iter()
                 .all(|hit| hit.function != "save")
         );
@@ -999,6 +1022,38 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
         std::fs::write(connector.join(ENTRY), only).unwrap();
         assert!(Catalog::load(&roots, false).unwrap().connectors.is_empty());
         assert_eq!(Catalog::load(&roots, true).unwrap().connectors.len(), 1);
+    }
+
+    #[test]
+    fn as_of_filter_hides_connectors_without_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let supported = dir.path().join("bounded");
+        let unsupported = dir.path().join("live");
+        std::fs::create_dir_all(&supported).unwrap();
+        std::fs::create_dir_all(&unsupported).unwrap();
+        let index = "import type { Ctx } from \"../centaur\";\n\
+                     export async function ping(args: {}, ctx: Ctx): Promise<{ ok: boolean }> { return { ok: true }; }\n";
+        std::fs::write(
+            supported.join(MANIFEST),
+            "description = \"Bounded\"\nas_of = true\n",
+        )
+        .unwrap();
+        std::fs::write(supported.join(ENTRY), index).unwrap();
+        std::fs::write(unsupported.join(MANIFEST), "description = \"Live\"\n").unwrap();
+        std::fs::write(unsupported.join(ENTRY), index).unwrap();
+
+        let catalog = Catalog::load(&[dir.path().to_owned()], false).unwrap();
+        assert_eq!(catalog.visible(None, false).count(), 2);
+        let bounded: Vec<&str> = catalog
+            .visible(None, true)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(bounded, ["bounded"]);
+        assert!(catalog.find("bounded", None, true).is_some());
+        assert!(catalog.find("live", None, true).is_none());
+        let hits = catalog.search("ping", 8, None, true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tool, "bounded");
     }
 
     fn load_one(index: &str, libs: &[(&str, &str)]) -> Result<Catalog> {
@@ -1163,5 +1218,46 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
         );
         assert!(!policy(Some(&["google-docs"]), &[]).allows("google_docs"));
         assert!(!policy(Some(&["Slack"]), &[]).allows("slack"));
+    }
+
+    #[test]
+    fn mcp_only_connectors_are_hidden_unless_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        std::fs::create_dir_all(&regular).unwrap();
+        std::fs::write(
+            regular.join("connector.toml"),
+            "description = \"Regular\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            regular.join("index.ts"),
+            "export async function ping(): Promise<string> { return \"ok\"; }\n",
+        )
+        .unwrap();
+
+        let mcp = dir.path().join("mcp_tool");
+        std::fs::create_dir_all(&mcp).unwrap();
+        std::fs::write(
+            mcp.join("connector.toml"),
+            "description = \"MCP only\"\nmcp_only = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mcp.join("index.ts"),
+            "export async function spawn(): Promise<string> { return \"ok\"; }\n",
+        )
+        .unwrap();
+
+        let roots = [dir.path().to_path_buf()];
+        let default_catalog = Catalog::load(&roots, true).unwrap();
+        assert!(default_catalog.connectors.contains_key("regular"));
+        assert!(!default_catalog.connectors.contains_key("mcp_tool"));
+        assert!(default_catalog.search("spawn", 5, None, false).is_empty());
+
+        let mcp_catalog = Catalog::load_with_mcp(&roots, false, true).unwrap();
+        assert!(mcp_catalog.connectors.contains_key("regular"));
+        assert!(mcp_catalog.connectors.contains_key("mcp_tool"));
+        assert!(!mcp_catalog.search("spawn", 5, None, false).is_empty());
     }
 }
