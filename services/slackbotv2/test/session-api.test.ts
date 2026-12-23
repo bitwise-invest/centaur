@@ -834,9 +834,10 @@ describe('forwardToSessionApi overrides', () => {
     })
     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage('hi')))
     const creates = requests.filter(request => request.url.endsWith('.000100'))
-    expect(creates.map(request => (request.body as { harness_type: string }).harness_type)).toEqual(
-      ['codex', 'amp']
-    )
+    expect(creates.map(request => request.body)).toEqual([
+      expect.objectContaining({ default_harness_type: 'codex' }),
+      expect.objectContaining({ harness_type: 'amp' })
+    ])
   })
 
   test('restarts an existing disabled harness instead of routing back to it on conflict', async () => {
@@ -858,7 +859,7 @@ describe('forwardToSessionApi overrides', () => {
     )
     const creates = requests.filter(request => request.url.endsWith('.000100'))
     expect(creates.map(request => request.body)).toEqual([
-      expect.objectContaining({ harness_type: 'codex' }),
+      expect.objectContaining({ default_harness_type: 'codex' }),
       expect.objectContaining({ harness_type: 'codex', on_harness_conflict: 'restart' })
     ])
     expect(requests.some(request => request.url.endsWith('/execute'))).toBe(true)
@@ -1131,6 +1132,73 @@ describe('session principal display name', () => {
       }
     )
     expect(createBody(requests).metadata?.slack_team_id).toBe('TEXTERNAL')
+  })
+
+  test('channel execute metadata omits slack_team_id when users.info fails', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const dm = apiMessage('hi')
+    dm.threadId = 'slack:D9:1700000000.000100'
+    dm.raw = { channel: 'D9', team: 'THOST' }
+    dm.teamId = 'THOST'
+    const channelMessage = apiMessage('hi in channel')
+    channelMessage.threadId = 'slack:C1:1700000000.000100'
+    channelMessage.raw = { channel: 'C1', team: 'THOST' }
+    channelMessage.teamId = 'THOST'
+    await withSlackStub(
+      () => Response.json({ error: 'user_not_found', ok: false }),
+      async () => {
+        // Warm the negative cache from a DM first to prove an unverified DM
+        // fallback team cannot leak into a subsequent channel turn.
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+          forwardInput(dm)
+        )
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+          forwardInput(channelMessage)
+        )
+      }
+    )
+    const channelExecute = requests.find(
+      request =>
+        request.url.includes('C1')
+        && request.url.endsWith('/execute')
+    )?.body as { metadata?: { slack_team_id?: string } } | undefined
+    expect(channelExecute?.metadata?.slack_team_id).toBeUndefined()
+  })
+
+  test('channel execute metadata uses authoritative users.info team_id when lookup succeeds', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const channelMessage = apiMessage('hi in channel')
+    channelMessage.threadId = 'slack:C1:1700000000.000100'
+    channelMessage.raw = { channel: 'C1', team: 'THOST' }
+    channelMessage.teamId = 'THOST'
+    await withSlackStub(
+      url => {
+        if (url.includes('users.info')) {
+          return Response.json({
+            ok: true,
+            user: {
+              profile: { display_name: 'Ada Lovelace' },
+              team_id: 'THOST'
+            }
+          })
+        }
+        return Response.json({ ok: true, profile: { display_name: 'Ada Lovelace' } })
+      },
+      async () => {
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+          forwardInput(channelMessage)
+        )
+      }
+    )
+    const channelExecute = requests.find(
+      request =>
+        request.url.includes('C1')
+        && request.url.endsWith('/execute')
+    )?.body as { metadata?: { slack_team_id?: string } } | undefined
+    expect(channelExecute?.metadata?.slack_team_id).toBe('THOST')
   })
 
   test('falls back to no name when the channel lookup fails', async () => {
