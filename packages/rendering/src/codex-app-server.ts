@@ -51,6 +51,7 @@ type CodexMapperState = {
   answerText: string
   commentaryByItemId: Map<string, string>
   unphasedByItemId: Map<string, string>
+  reasonedSinceUnphased: boolean
   harnessCommentaryText: string
   commentaryText: string
   completedItemIds: Set<string>
@@ -212,7 +213,8 @@ export class CodexAppServerRendererEventMapper
     ensureCommentarySegmentBreak(event, this.state)
     if (this.deferUnphasedAgentMessages) {
       prepareUnphasedMessage(event, this.state)
-      if (eventContinuesTurn(event)) this.state.unphasedByItemId.clear()
+      if (isReasoningEvent(event)) this.state.reasonedSinceUnphased = true
+      else if (eventContinuesTurn(event)) this.state.unphasedByItemId.clear()
     }
 
     if (!this.summarizedTasks) {
@@ -768,6 +770,7 @@ function newState(): CodexMapperState {
     answerText: '',
     commentaryByItemId: new Map(),
     unphasedByItemId: new Map(),
+    reasonedSinceUnphased: false,
     harnessCommentaryText: '',
     commentaryText: '',
     completedItemIds: new Set(),
@@ -886,15 +889,23 @@ function prepareUnphasedMessage(event: any, state: CodexMapperState): void {
   if (event?.type !== 'item.started') return
   const itemType = event?.item?.type
   if (itemType !== 'agentMessage' && itemType !== 'agent_message') return
-  if (agentMessageItemPhase(event?.item)) state.unphasedByItemId.clear()
+  if (agentMessageItemPhase(event?.item) || state.reasonedSinceUnphased) {
+    state.unphasedByItemId.clear()
+  }
+  state.reasonedSinceUnphased = false
+}
+
+function isReasoningEvent(event: any): boolean {
+  return (
+    String(event?.type ?? '').startsWith('item.reasoning.') || event?.item?.type === 'reasoning'
+  )
 }
 
 function eventContinuesTurn(event: any): boolean {
   const type = String(event?.type ?? '')
-  if (type.startsWith('item.reasoning.')) return true
   if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
     // Every item other than a message is work: commands, file changes, tool,
-    // MCP, web search and sub-agent calls, reasoning, compaction, and so on.
+    // MCP, web search and sub-agent calls, compaction, and so on.
     const itemType = String(event?.item?.type ?? '')
     return (
       itemType !== '' &&
